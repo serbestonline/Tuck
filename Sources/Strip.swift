@@ -27,7 +27,8 @@ func appWindows() -> [CGRect] {
     let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
     return list.compactMap { info in
         guard info[kCGWindowOwnerPID as String] as? pid_t != getpid(),
-              !["Window Server", "Dock"].contains(info[kCGWindowOwnerName as String] as? String ?? ""),
+              // MenuBarAgent: macOS 27'de çentikli ekranın menü çubuğunu ekran genişliğinde kaplar, tam ekran sanılmasın.
+              !["Window Server", "Dock", "MenuBarAgent"].contains(info[kCGWindowOwnerName as String] as? String ?? ""),
               (info[kCGWindowLayer as String] as? Int ?? -1) >= 0 else { return nil }
         return info[kCGWindowBounds as String].flatMap { CGRect(dictionaryRepresentation: $0 as! CFDictionary) }
     }
@@ -40,16 +41,25 @@ extension NSScreen {
 
 @MainActor
 final class StripController {
-    var enabled = true { didSet { refresh() } }
+    var enabled = true {
+        didSet {
+            refresh()
+            if enabled { captureBackgrounds() }
+        }
+    }
     private var strips: [CGDirectDisplayID: StripWindow] = [:]
     private var bar: MenuBar?
     private let mirror = MenuMirror()
     private var openMenu: NSMenu?
     private var capturing = false
+    private var recapturePending = false
 
     func start() {
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refresh() }
+            MainActor.assumeIsolated {
+                self?.refresh()
+                self?.captureBackgrounds()
+            }
         }
         // Menüler uygulama içinde de değişir (yeni pencere, farklı sekme); yarım saniyede bir bakmak yeterli.
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
@@ -59,6 +69,7 @@ final class StripController {
             }
         }
         refresh()
+        captureBackgrounds()
     }
 
     func refresh() {
@@ -108,29 +119,62 @@ final class StripController {
         return (CGPoint(x: x, y: primary.maxY - strip.frame.midY), bar.menus.map { axString($0, kAXTitleAttribute) ?? "" })
     }
 
-    // Her ekranın menü çubuğu boyunca yalnız masaüstü katmanını yakalar: menü yazıları ve şeridin kendisi
+    // Her ekranın menü çubuğu boyunca çubuğun arkasında görüneni yakalar: menü yazıları ve şeridin kendisi
     // görüntüye girmez. Şerit genişleyip daralınca aynı görüntünün başka bir parçasını çizer.
     private func captureBackgrounds() {
-        guard !capturing, CGPreflightScreenCaptureAccess(), strips.values.contains(where: \.isVisible) else { return }
+        guard CGPreflightScreenCaptureAccess(), strips.values.contains(where: \.isVisible) else { return }
+        if capturing {
+            recapturePending = true
+            return
+        }
         capturing = true
         Task {
-            defer { capturing = false }
+            defer {
+                capturing = false
+                if recapturePending {
+                    recapturePending = false
+                    captureBackgrounds()
+                }
+            }
             guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) else { return }
-            let desktop = content.windows.filter { $0.windowLayer < 0 }
+            // Menü çubuğu katmanları (yazılar, MenuBarAgent, durum ikonları) ve Tuck'ın kendisi dışarıda kalır;
+            // geri kalan, çubuğun arkasında gerçekten görünendir (duvar kağıdı, pencere gölgesi ya da siyah zemin).
+            let above = content.windows.filter { $0.windowLayer >= 24 || $0.owningApplication?.processID == getpid() }
             for (id, strip) in strips where strip.isVisible {
                 guard let display = content.displays.first(where: { $0.displayID == id }),
                       let screen = NSScreen.screens.first(where: { $0.displayID == id }) else { continue }
-                let config = SCStreamConfiguration()
-                config.sourceRect = CGRect(x: 0, y: 0, width: screen.frame.width, height: screen.menuBarHeight)
-                config.width = Int(screen.frame.width * screen.backingScaleFactor)
-                config.height = Int(screen.menuBarHeight * screen.backingScaleFactor)
-                config.showsCursor = false
-                let filter = SCContentFilter(display: display, including: desktop)
-                if let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) {
+                let filter = SCContentFilter(display: display, excludingWindows: above)
+                if let image = await captureStripImage(filter: filter, screen: screen) {
                     strip.view.background = image
                 }
             }
         }
+    }
+
+    private func captureStripImage(filter: SCContentFilter, screen: NSScreen) async -> CGImage? {
+        let sourceRect = CGRect(x: 0, y: 0, width: screen.frame.width, height: screen.menuBarHeight)
+        let width = Int(screen.frame.width * screen.backingScaleFactor)
+        let height = Int(screen.menuBarHeight * screen.backingScaleFactor)
+        if #available(macOS 26.0, *) {
+            // SCStreamConfiguration tabanlı captureImage, macOS 26/27'de pencerenin menü çubuğuna taşan
+            // üst gölgesini yakalamadığı için şerit kenarlarında sert geçiş bırakır. SCScreenshotConfiguration
+            // ekranın gerçek kompozitini (pencere gölgesi dahil) yakalar.
+            let config = SCScreenshotConfiguration()
+            config.sourceRect = sourceRect
+            config.width = width
+            config.height = height
+            config.showsCursor = false
+            config.ignoreShadows = false
+            config.displayIntent = .local
+            config.dynamicRange = .sdr
+            return (try? await SCScreenshotManager.captureScreenshot(contentFilter: filter, configuration: config))?.sdrImage
+        }
+        let config = SCStreamConfiguration()
+        config.sourceRect = sourceRect
+        config.width = width
+        config.height = height
+        config.showsCursor = false
+        return try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
     }
 }
 
